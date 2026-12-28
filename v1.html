@@ -1,0 +1,70 @@
+
+<!DOCTYPE html>
+<html>
+<body>
+<input type="file" id="file">
+<button id="write">Write payload</button>
+<button id="read">Save payload</button>
+<pre id="status"></pre>
+
+<script>
+const status = document.getElementById("status");
+
+document.getElementById("write").onclick = async () => {
+  try {
+    const file = document.getElementById("file").files[0];
+    if (!file) throw new Error("Select a file");
+
+    const ndef = new NDEFReader();
+
+    await ndef.write({
+      records: [{
+        recordType: "mime",
+        mediaType: "application/octet-stream",
+        data: await file.arrayBuffer()
+      }]
+    });
+
+    status.textContent = "Written: " + file.size + " bytes";
+  } catch (e) {
+    status.textContent = e.toString();
+  }
+};
+
+document.getElementById("read").onclick = async () => {
+  try {
+    const ndef = new NDEFReader();
+
+    ndef.onreading = ({ message }) => {
+      const record = message.records.find(
+        r => r.recordType === "mime" &&
+             r.mediaType === "application/octet-stream"
+      );
+
+      if (!record) {
+        status.textContent = "No binary payload found";
+        return;
+      }
+
+      const url = URL.createObjectURL(
+        new Blob([record.data])
+      );
+
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "payload.bin";
+      a.click();
+
+      URL.revokeObjectURL(url);
+      status.textContent = "Saved: " + record.data.byteLength + " bytes";
+    };
+
+    await ndef.scan();
+    status.textContent = "Waiting for tag...";
+  } catch (e) {
+    status.textContent = e.toString();
+  }
+};
+</script>
+</body>
+</html>
