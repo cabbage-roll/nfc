@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body>
+  <textarea id="txt" rows="8" style="width:100%;max-width:100%;box-sizing:border-box;" placeholder="Text or emoji"></textarea><br>
+  <span id="info">0 / 716 B tag</span><br>
+  <label>Zstd:
+    <select id="zstd">
+      <option value="auto" selected>auto</option>
+      <option value="on">on</option>
+      <option value="off">off</option>
+    </select>
+  </label>
+  <span id="lvlWrap">
+    <label>Level:
+      <select id="lvl"><option>1</option><option selected>3</option><option>9</option><option>19</option></select>
+    </label>
+  </span><br>
+  <label><input type="checkbox" id="ignoreSize"> Ignore size limits</label><br>
+  <button id="write">Write NFC</button>
+  <pre id="status">Loading Zstd...</pre>
+
+  <script type="module">
+    import { init, compress, decompress } from "https://esm.sh/@structured-world/structured-zstd";
+
+    const TAG_MAX = 716;
+    const MIME = "application/zstd";
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const $ = id => document.getElementById(id);
+    const [txtEl, infoEl, zstdEl, lvlWrapEl, lvlEl, ignoreSizeEl, statusEl] =
+      ["txt", "info", "zstd", "lvlWrap", "lvl", "ignoreSize", "status"].map($);
+
+    let ready = false, writing = false, scanCtrl = null;
+    const ensureReady = async () => ready || (await init(), ready = true);
+    const run = fn => Promise.resolve().then(fn).catch(e => { statusEl.textContent = e.toString(); });
+
+    // MIME: flags(1) + typeLen(1) + len(1 or 4) + MIME.length(16)
+    // Text: flags(1) + typeLen(1) + len(1 or 4) + type("T"=1) + status/lang("\x02en"=3)
+    function overheadFor(isMime, payloadLen) {
+      const lenBytes = payloadLen >= 256 ? 4 : 1;
+      return isMime ? 2 + lenBytes + MIME.length : 6 + lenBytes;
+    }
+
+    function wantsZstd(rawLen) {
+      if (zstdEl.value === "off") return false;
+      if (zstdEl.value === "on") return true;
+      return !ignoreSizeEl.checked && rawLen + overheadFor(false, rawLen) > TAG_MAX;
+    }
+
+    function syncLevelVisibility() {
+      lvlWrapEl.style.display = zstdEl.value === "off" ? "none" : "";
+    }
+
+    function stopScan() {
+      scanCtrl?.abort();
+      scanCtrl = null;
+    }
+
+    async function startScan(msg = "Scanning tag...") {
+      if (writing) return;
+      stopScan();
+      scanCtrl = new AbortController();
+      const ndef = new NDEFReader();
+      ndef.onreading = ({ message }) => run(async () => {
+        if (writing) return;
+        const zRec = message.records.find(r => r.recordType === "mime" && r.mediaType === MIME);
+        if (zRec?.data) {
+          const bytes = new Uint8Array(zRec.data.buffer, zRec.data.byteOffset, zRec.data.byteLength);
+          const text = dec.decode(await decompress(bytes));
+          txtEl.value = text;
+          await updateInfo();
+          statusEl.textContent = `Read Zstd (${bytes.length}B) -> ${enc.encode(text).length}B text | Scanning...`;
+          return;
+        }
+        const tRec = message.records.find(r => r.recordType === "text");
+        if (tRec?.data) {
+          const text = new TextDecoder(tRec.encoding || "utf-8").decode(tRec.data);
+          txtEl.value = text;
+          await updateInfo();
+          statusEl.textContent = `Read text (${enc.encode(text).length}B) | Scanning...`;
+          return;
+        }
+        statusEl.textContent = "No text or Zstd record found | Scanning...";
+      });
+      await ndef.scan({ signal: scanCtrl.signal });
+      if (!writing) statusEl.textContent = msg;
+    }
+
+    async function resolvePayload(val, raw) {
+      if (!wantsZstd(raw.length)) return { z: false, payload: raw, data: val, compLen: null };
+      const comp = await compress(raw, +lvlEl.value);
+      return comp.length < raw.length
+        ? { z: true, payload: comp, data: comp, compLen: comp.length }
+        : { z: false, payload: raw, data: val, compLen: comp.length };
+    }
+
+    async function updateInfo() {
+      syncLevelVisibility();
+      const raw = enc.encode(txtEl.value);
+      if (!raw.length) return void (infoEl.textContent = `0 / ${TAG_MAX} B tag`);
+      await ensureReady();
+      const { z, payload, compLen } = await resolvePayload(txtEl.value, raw);
+      const rawTag = raw.length + overheadFor(false, raw.length);
+      const est = payload.length + overheadFor(z, payload.length);
+      const zLabel = compLen === null ? "" : `zstd: ${compLen}B (${compLen + overheadFor(true, compLen)}B tag) | `;
+      const over = est > TAG_MAX ? " [OVER]" : "";
+      infoEl.textContent =
+        `raw: ${raw.length}B (${rawTag}B tag) | ` +
+        zLabel +
+        `active: ${est}/${TAG_MAX}B tag (${z ? "ZSTD" : "RAW"})${over}`;
+    }
+
+    for (const el of [txtEl, lvlEl, zstdEl, ignoreSizeEl]) el.oninput = el.onchange = () => run(updateInfo);
+
+    $("write").onclick = () => run(async () => {
+      await ensureReady();
+      const val = txtEl.value, raw = enc.encode(val);
+      if (!raw.length) throw new Error("Enter text");
+
+      const { z, payload, data } = await resolvePayload(val, raw);
+      const estTag = payload.length + overheadFor(z, payload.length);
+      if (!ignoreSizeEl.checked && estTag > TAG_MAX) {
+        throw new Error(`${z ? "Too big even with Zstd" : "Too big"}: ~${estTag}B > ${TAG_MAX}B tag (${payload.length}B payload)`);
+      }
+
+      writing = true;
+      stopScan();
+      const record = z ? { recordType: "mime", mediaType: MIME, data } : { recordType: "text", data };
+      const over = estTag > TAG_MAX ? " [OVER LIMIT]" : "";
+      statusEl.textContent = z
+        ? `Writing Zstd (${payload.length}B payload, ~${estTag}B tag from ${raw.length}B)${over}...`
+        : `Writing text (${payload.length}B payload, ~${estTag}B tag)${over}...`;
+
+      try {
+        await new NDEFReader().write({ records: [record] });
+        statusEl.textContent = "Written OK - resuming scan...";
+      } finally {
+        writing = false;
+        await startScan("Scanning tag...");
+      }
+    });
+
+    ensureReady()
+      .then(async () => {
+        await updateInfo();
+        await startScan("Ready - scanning tag...");
+      })
+      .catch(e => { statusEl.textContent = "Zstd init failed: " + e.toString(); });
+  </script>
+</body>
+</html>
