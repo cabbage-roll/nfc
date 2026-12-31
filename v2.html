@@ -1,0 +1,153 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zstd → NFC 716B</title>
+<!-- wasm embedded as base64 in this single js file; no separate .wasm fetch -->
+<script src="https://cdn.jsdelivr.net/npm/zstd-codec@0.2.0/dist/zstd-codec.bundle.min.js"></script>
+</head>
+<body style="font-family:monospace">
+<h3>zstd ⇄ MIFARE Classic 1K (716 B NDEF)</h3>
+<p>Android Chrome only. Format the card once with NXP TagWriter ("Format tag for NDEF") — Web NFC cannot format MIFARE Classic. Then: paste text → compress+verify is automatic → WRITE TAG / READ TAG.</p>
+
+<textarea id="text" rows="8" style="width:100%" placeholder="paste text here"></textarea>
+
+<p>
+level <input id="level" type="number" min="1" max="22" value="19" style="width:3em">
+<label><input type="checkbox" id="tnfun" checked> TNF unknown record (saves 17 B vs MIME type)</label>
+<button id="write">WRITE TAG</button>
+<button id="read">READ TAG</button>
+</p>
+
+<p id="stat">loading wasm…</p>
+
+<hr>
+<p><b>dictionary</b> (lives in this page/localStorage, NOT on the card — it's free bytes):<br>
+<textarea id="samples" rows="3" style="width:100%" placeholder="paste sample English text; blank line = one sample"></textarea>
+dict bytes <input id="dictsize" type="number" value="2048" min="64" max="65536" style="width:6em">
+<button id="train">TRAIN</button>
+<button id="forget">FORGET</button>
+or load file <input type="file" id="dictfile" accept=".dict,.bin">
+</p>
+<p id="dstat">no dictionary</p>
+<p>dict base64 (paste into EMBEDDED_DICT_B64 in source, redeploy, so every reader shares it):<br>
+<textarea id="b64" rows="2" style="width:100%" readonly></textarea></p>
+
+<pre id="log"></pre>
+
+<script>
+"use strict";
+const EMBEDDED_DICT_B64 = ""; // ← trained dict base64 goes here before deploying
+
+const $ = id => document.getElementById(id);
+const TE = new TextEncoder(), TD = new TextDecoder();
+const MAGIC = [0x28,0xB5,0x2F,0xFD]; // zstd frame magic
+let simple=null, advanced=null, dict=null, last=null, timer=null;
+
+function log(m){ const L=$("log"); L.textContent=(new Date().toLocaleTimeString()+" "+m+"\n")+L.textContent; }
+function toB64(u){ let s=""; for(let i=0;i<u.length;i+=0x8000) s+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000)); return btoa(s); }
+function fromB64(b){ const s=atob(b), u=new Uint8Array(s.length); for(let i=0;i<s.length;i++) u[i]=s.charCodeAt(i); return u; }
+
+function setDict(u, persist=true){
+  dict = u && u.length ? u : null;
+  $("b64").value = dict ? toB64(dict) : "";
+  $("dstat").textContent = dict ? "dict: "+dict.length+" B (used for compress AND decompress)" : "no dictionary";
+  if(persist){ dict ? localStorage.setItem("zstdDict",toB64(dict)) : localStorage.removeItem("zstdDict"); }
+  run();
+}
+
+ZstdCodec.run(z => {
+  simple = new z.Simple();
+  advanced = new z.Advanced();
+  const e = EMBEDDED_DICT_B64, s = localStorage.getItem("zstdDict");
+  if(e) setDict(fromB64(e), false); else if(s) setDict(fromB64(s), false);
+  if(!("NDEFReader" in window)) log("⚠ no Web NFC here — Android Chrome only. Compression demo still works.");
+  $("stat").textContent = "wasm ready";
+  run();
+});
+
+// exact-ish NDEF accounting: record header + TLV block + NLEN + terminator
+function ndefTotal(payload){
+  const unknown = $("tnfun").checked, TYPELEN = unknown ? 0 : 16; // "application/zstd" = 16 B
+  const hdr = (payload<=255 ? 3 : 6) + TYPELEN;
+  const msg = payload + hdr;
+  return msg + 2 + (msg<=254 ? 2 : 4) + 1;
+}
+
+function run(){
+  if(!simple) return;
+  const raw = TE.encode($("text").value);
+  if(!raw.length){ $("stat").textContent=""; last=null; return; }
+  const lvl = Math.min(22, Math.max(1, +$("level").value || 19));
+  try{
+    const comp  = new Uint8Array(dict ? advanced.compress(raw,lvl,dict) : simple.compress(raw,lvl));
+    const back  = new Uint8Array(dict ? advanced.decompress(comp,dict) : simple.decompress(comp));
+    const ok    = back.length===raw.length && back.every((b,i)=>b===raw[i]);
+    const total = ndefTotal(comp.length);
+    const fits  = total<=716;
+    $("stat").innerHTML = "raw "+raw.length+" B → zstd "+comp.length+" B ("+(raw.length/comp.length).toFixed(2)+
+      "×) — NDEF ≈ "+total+"/716 B "+(fits?"✅ FITS":"❌ TOO BIG")+" — roundtrip "+(ok?"✅":"❌ MISMATCH");
+    $("stat").style.color = fits ? "" : "#b00";
+    last = comp;
+  }catch(e){ $("stat").textContent="error: "+e.message; last=null; }
+}
+ $("text").oninput  = ()=>{ clearTimeout(timer); timer=setTimeout(run,250); };
+ $("level").oninput = ()=>{ clearTimeout(timer); timer=setTimeout(run,250); };
+ $("tnfun").onchange = run;
+
+ $("write").onclick = async () => {
+  if(!last){ log("nothing compressed yet"); return; }
+  if(!("NDEFReader" in window)){ log("Web NFC not supported — Android Chrome only"); return; }
+  try{
+    const rec = $("tnfun").checked
+      ? {recordType:"unknown", data:last}
+      : {recordType:"mime", mediaType:"application/zstd", data:last};
+    log("touch the card…");
+    await new NDEFReader().write({records:[rec]}, {overwrite:true});
+    log("wrote "+last.length+" B ✅");
+  }catch(e){ log("write failed: "+e.message); }
+};
+
+ $("read").onclick = async () => {
+  if(!("NDEFReader" in window)){ log("Web NFC not supported — Android Chrome only"); return; }
+  const n = new NDEFReader(), c = new AbortController();
+  const t = setTimeout(()=>c.abort(), 30000);
+  try{
+    log("hold card to phone…");
+    await n.scan({signal:c.signal});
+    n.onreading = ev => {
+      clearTimeout(t);
+      for(const r of ev.message.records){
+        if(!r.data) continue;
+        const u = new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+        if(u.length>=4 && MAGIC.every((m,i)=>u[i]===m)){ // detect by magic, not record type
+          try{
+            const out = new Uint8Array(dict ? advanced.decompress(u,dict) : simple.decompress(u));
+            $("text").value = TD.decode(out); run();
+            log("read "+u.length+" B → "+out.length+" B text ✅");
+          }catch(e){ log("decompress failed: "+e.message+(dict?" (dict mismatch?)":"")); }
+          return;
+        }
+      }
+      log("no zstd payload (records: "+ev.message.records.map(r=>r.recordType).join(", ")+")");
+    };
+    n.onreadingerror = ()=>{ clearTimeout(t); log("read error — card NDEF-formatted?"); };
+  }catch(e){ log("scan failed: "+e.message); }
+};
+
+ $("train").onclick = async () => {
+  if(!advanced){ log("wasm not ready"); return; }
+  try{
+    const samples = $("samples").value.split(/\n\s*\n/).map(s=>TE.encode(s.trim())).filter(s=>s.length);
+    if(samples.length<20) log("hint: trainer likes ≥20 decent samples");
+    const d = new Uint8Array(await advanced.train(samples, {level:3, dictBytes:Math.max(64,+$("dictsize").value||2048)}));
+    setDict(d);
+    log("trained "+d.length+" B dict from "+samples.length+" samples ✅ — embed base64 + redeploy to share it");
+  }catch(e){ log("train failed: "+e.message+" — more/longer samples?"); }
+};
+ $("forget").onclick = ()=>setDict(null);
+ $("dictfile").onchange = async e => { const f=e.target.files[0]; if(f) setDict(new Uint8Array(await f.arrayBuffer())); };
+</script>
+</body>
+</html>
